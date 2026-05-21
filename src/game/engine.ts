@@ -1,6 +1,40 @@
-import type { Vec2, CharacterDef } from './defs'
-import { CHARACTERS, getRank, PHASES, getPhase } from './defs'
+import type { Vec2, CharacterDef } from './characters'
+import { CHARACTERS } from './characters'
+import { getRank, PHASES, getPhase, getPhaseById, drawBackground, loadPhaseBackgrounds } from './maps'
 import { SFX } from './sounds'
+
+// ==================== IMAGE ASSETS ====================
+let attkImg: HTMLImageElement | null = null
+let attkLoaded = false
+let overrideImg: HTMLImageElement | null = null
+let overrideLoaded = false
+let overrideAtkImg: HTMLImageElement | null = null
+let overrideAtkLoaded = false
+let overrideSuperImg: HTMLImageElement | null = null
+let overrideSuperLoaded = false
+
+function loadAssets() {
+  if (!attkLoaded) {
+    attkImg = new Image()
+    attkImg.onload = () => { attkLoaded = true }
+    attkImg.src = '/attk.png'
+  }
+  if (!overrideLoaded) {
+    overrideImg = new Image()
+    overrideImg.onload = () => { overrideLoaded = true }
+    overrideImg.src = '/override.png'
+  }
+  if (!overrideAtkLoaded) {
+    overrideAtkImg = new Image()
+    overrideAtkImg.onload = () => { overrideAtkLoaded = true }
+    overrideAtkImg.src = '/mtbacana.png'
+  }
+  if (!overrideSuperLoaded) {
+    overrideSuperImg = new Image()
+    overrideSuperImg.onload = () => { overrideSuperLoaded = true }
+    overrideSuperImg.src = '/special.png'
+  }
+}
 
 // ==================== CONSTANTS ====================
 export const W = 800
@@ -25,10 +59,11 @@ export interface Player {
 export interface Enemy {
   pos: Vec2; hp: number; maxHp: number; speed: number; size: number
   type: number; xpVal: number; flash: number; isElite: boolean; isBoss: boolean
+  attackTimer: number; attackCooldown: number; pattern: number
 }
 
 export interface Projectile {
-  pos: Vec2; vel: Vec2; damage: number; color: string; size: number
+  pos: Vec2; vel: Vec2; damage: number; color: string; size: number; fromEnemy?: boolean
 }
 
 export interface Particle {
@@ -55,6 +90,8 @@ export interface GameState {
 
 // ==================== CREATE STATE ====================
 export function createGameState(charId: string): GameState {
+  loadPhaseBackgrounds()
+  loadAssets()
   const char = CHARACTERS.find(c => c.id === charId) || CHARACTERS[0]
   const cHp = char.hp
   return {
@@ -62,14 +99,14 @@ export function createGameState(charId: string): GameState {
       pos: { x: W / 2, y: H / 2 }, hp: cHp, maxHp: cHp, xp: 0, level: 1,
       kills: 0, score: 0, credits: 0, rankPoints: 0,
       shootTimer: 0, iframes: 0, dir: 1, combo: 0, comboTimer: 0,
-      upgrades: {}, skillsUnlocked: [true, true, true],
+      upgrades: {}, skillsUnlocked: char.skills.map((_, i) => char.id === 'admin' || false),
       superCharge: 0, superActive: false, superTimer: 0,
       charId, dashVx: 0, dashVy: 0, dashTimer: 0,
     },
     enemies: [], projectiles: [], particles: [], damageNums: [],
     wave: 1, gameOver: false, paused: false,
     waveTimer: 0, spawnTimer: 1, screenShake: 0, char,
-    skillCooldowns: [0, 0, 0], superFx: { active: false, timer: 0, phase: 0, color: char.color, particles: [] },
+    skillCooldowns: char.skills.map(() => 0), superFx: { active: false, timer: 0, phase: 0, color: char.color, particles: [] },
     phaseId: 'hacker', killsInPhase: 0, bossSpawned: false,
     lastPhaseId: 'hacker', phaseChanged: false,
   }
@@ -156,8 +193,54 @@ function drawBlade(ctx: CanvasRenderingContext2D, x: number, y: number, dir: num
   ctx.fillRect(p(x) + (dir > 0 ? s(8) : s(-10)), p(y) - s(1), s(3), s(1))
 }
 
-const DRAW_FN: Record<string, (ctx: CanvasRenderingContext2D, x: number, y: number, dir: number, flash: boolean) => void> = {
-  hacker: drawHacker, mage: drawMage, blade: drawBlade,
+function drawAdmin(ctx: CanvasRenderingContext2D, x: number, y: number, dir: number, flash: boolean, attacking?: boolean, superActive?: boolean) {
+  const sz = PLAYER_SIZE * 2.2
+  const usingSuper = superActive && overrideSuperLoaded && overrideSuperImg
+  const usingAtk = !usingSuper && attacking && overrideAtkLoaded && overrideAtkImg
+  const img = usingSuper ? overrideSuperImg : (usingAtk ? overrideAtkImg : (overrideLoaded && overrideImg ? overrideImg : null))
+  if (img) {
+    if (flash) { ctx.globalAlpha = 0.5 }
+    ctx.drawImage(img, x - sz / 2, y - sz / 2 + 2, sz, sz)
+    ctx.globalAlpha = 1
+    // Aura glow
+    ctx.fillStyle = usingSuper ? 'rgba(255,50,50,0.15)' : (usingAtk ? 'rgba(255,200,0,0.1)' : 'rgba(255,0,255,0.08)')
+    ctx.beginPath()
+    ctx.arc(x, y, sz * 0.8, 0, Math.PI * 2)
+    ctx.fill()
+  } else {
+    // Fallback pixel art
+    const p = (v: number) => Math.round(v)
+    const s = (v: number) => Math.round(v * (PLAYER_SIZE / 22))
+    if (flash) { ctx.fillStyle = '#ffffff' } else { ctx.fillStyle = '#ff00ff' }
+    ctx.fillRect(p(x) - s(10), p(y) - s(16), s(20), s(20))
+    if (!flash) {
+      ctx.fillStyle = '#cc00cc'
+      ctx.fillRect(p(x) - s(10), p(y) - s(6), s(20), s(3))
+      ctx.fillStyle = '#ff66ff'
+      ctx.fillRect(p(x) - s(6), p(y) - s(22), s(12), s(8))
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(p(x) - s(5), p(y) - s(20), s(3), s(3))
+      ctx.fillRect(p(x) + s(2), p(y) - s(20), s(3), s(3))
+      ctx.fillStyle = '#660066'
+      ctx.fillRect(p(x) - s(6), p(y) + s(4), s(5), s(10))
+      ctx.fillRect(p(x) + s(1), p(y) + s(4), s(5), s(10))
+      ctx.fillStyle = '#aa00aa'
+      ctx.fillRect(p(x) - s(13), p(y) - s(13), s(5), s(12))
+      ctx.fillRect(p(x) + s(8), p(y) - s(13), s(5), s(12))
+      ctx.fillStyle = '#ffdd00'
+      ctx.fillRect(p(x) - s(4), p(y) - s(26), s(8), s(4))
+      ctx.fillRect(p(x) - s(6), p(y) - s(22), s(12), s(2))
+      ctx.fillStyle = 'rgba(255,0,255,0.15)'
+      ctx.fillRect(p(x) - s(14), p(y) - s(18), s(28), s(28))
+    }
+    ctx.fillStyle = '#ff88ff'
+    ctx.fillRect(p(x) + (dir > 0 ? s(13) : s(-17)), p(y) - s(6), s(6), s(4))
+    ctx.fillRect(p(x) + (dir > 0 ? s(15) : s(-17)), p(y) - s(5), s(4), s(6))
+  }
+}
+
+const DRAW_FN: Record<string, (ctx: CanvasRenderingContext2D, x: number, y: number, dir: number, flash: boolean, attacking?: boolean, superActive?: boolean) => void> = {
+  hacker: drawHacker, mage: drawMage, blade: drawBlade, admin: drawAdmin,
 }
 
 // ==================== ENEMY RENDERING (phase-aware) ====================
@@ -266,17 +349,17 @@ export function update(state: GameState, dt: number, keys: Set<string>, mouse: V
   let mx = 0, my = 0
   if (p.dashTimer > 0) { mx = p.dashVx; my = p.dashVy }
   else {
-    if (keys.has('w') || keys.has('arrowup')) my = -1
-    if (keys.has('s') || keys.has('arrowdown')) my = 1
-    if (keys.has('a') || keys.has('arrowleft')) mx = -1
-    if (keys.has('d') || keys.has('arrowright')) mx = 1
+    if (keys.has('w')) my = -1
+    if (keys.has('s')) my = 1
+    if (keys.has('a')) mx = -1
+    if (keys.has('d')) mx = 1
   }
   if (mx !== 0 || my !== 0) {
     const len = Math.sqrt(mx * mx + my * my)
     mx /= len; my /= len
     if (mx !== 0 && p.dashTimer <= 0) p.dir = mx > 0 ? 1 : -1
   }
-  const speedBonus = getStat(p.upgrades, 'speed')
+  const speedBonus = getStat(p.upgrades, 'spd')
   const spd = ch.speed + speedBonus * 8
   p.pos.x += mx * spd * dt
   p.pos.y += my * spd * dt
@@ -298,26 +381,136 @@ export function update(state: GameState, dt: number, keys: Set<string>, mouse: V
   // Super active timer
   if (p.superActive) {
     p.superTimer -= dt * 1000
-    if (p.superTimer <= 0) p.superActive = false
-    // Super effect damages all enemies over time
-    g.enemies.forEach(e => {
-      e.hp -= (15 + p.level * 2) * dt
-      e.flash = 50
-    })
-    // Super particles
-    if (Math.random() > 0.3) {
-      const angle = Math.random() * Math.PI * 2
-      const dist = Math.random() * 400
-      g.particles.push({
-        pos: { x: p.pos.x + Math.cos(angle) * dist, y: p.pos.y + Math.sin(angle) * dist },
-        vel: { x: (Math.random() - 0.5) * 60, y: -50 - Math.random() * 80 },
-        life: 0.5 + Math.random() * 0.5,
-        maxLife: 0.5 + Math.random() * 0.5,
-        color: ch.color,
-        size: 3 + Math.random() * 5,
+    if (p.superTimer <= 0) {
+      p.superActive = false
+      // Super end explosion
+      g.screenShake = 12
+      spawnParticles(g, p.pos, '#ffdd00', 40, 200)
+      g.enemies.forEach(e => {
+        e.hp -= 30 + p.level * 3
+        e.flash = 200
       })
     }
-    g.screenShake = Math.max(g.screenShake, 4)
+    // Character-specific super continuous effect
+    switch (ch.id) {
+      case 'hacker':
+        // CODE RAIN: projectiles rain from sky
+        g.screenShake = Math.max(g.screenShake, 3)
+        if (Math.random() > 0.85) {
+          const rx = Math.random() * W
+          g.projectiles.push({
+            pos: { x: rx, y: -10 },
+            vel: { x: (Math.random() - 0.5) * 30, y: 300 + Math.random() * 100 },
+            damage: Math.round(8 + p.level * 2), color: ch.color, size: 4,
+          })
+        }
+        if (Math.random() > 0.7) {
+          g.particles.push({
+            pos: { x: p.pos.x + (Math.random() - 0.5) * 300, y: p.pos.y + (Math.random() - 0.5) * 300 },
+            vel: { x: (Math.random() - 0.5) * 20, y: -40 - Math.random() * 60 },
+            life: 0.6, maxLife: 0.6,
+            color: ch.color,
+            size: 2 + Math.random() * 3,
+          })
+        }
+        break
+      case 'mage':
+        // VOID RIFT: pull enemies toward center + continuous damage
+        g.screenShake = Math.max(g.screenShake, 5)
+        const cx = W / 2, cy = H / 2
+        g.enemies.forEach(e => {
+          const dx = cx - e.pos.x
+          const dy = cy - e.pos.y
+          const dist = Math.sqrt(dx * dx + dy * dy) || 1
+          e.pos.x += (dx / dist) * 120 * dt
+          e.pos.y += (dy / dist) * 120 * dt
+          e.hp -= (10 + p.level) * dt
+          e.flash = 60
+        })
+        if (Math.random() > 0.5) {
+          const angle = Math.random() * Math.PI * 2
+          const rad = 50 + Math.random() * 200
+          g.particles.push({
+            pos: { x: cx + Math.cos(angle) * rad, y: cy + Math.sin(angle) * rad },
+            vel: { x: -Math.cos(angle) * 40, y: -Math.sin(angle) * 40 },
+            life: 0.5 + Math.random() * 0.5, maxLife: 0.5 + Math.random() * 0.5,
+            color: ch.color, size: 3 + Math.random() * 4,
+          })
+        }
+        break
+      case 'blade':
+        // BLOOD MOON: waves of blades sweep the map
+        g.screenShake = Math.max(g.screenShake, 6)
+        if (Math.random() > 0.92) {
+          const side = Math.floor(Math.random() * 4)
+          let sx: number, sy: number, svx: number, svy: number
+          if (side === 0) { sx = -10; sy = Math.random() * H; svx = 400 + Math.random() * 100; svy = 0 }
+          else if (side === 1) { sx = W + 10; sy = Math.random() * H; svx = -400 - Math.random() * 100; svy = 0 }
+          else if (side === 2) { sx = Math.random() * W; sy = -10; svx = 0; svy = 400 + Math.random() * 100 }
+          else { sx = Math.random() * W; sy = H + 10; svx = 0; svy = -400 - Math.random() * 100 }
+          g.projectiles.push({
+            pos: { x: sx, y: sy },
+            vel: { x: svx, y: svy },
+            damage: Math.round(12 + p.level * 2), color: '#ef4444', size: 10,
+          })
+        }
+        if (Math.random() > 0.6) {
+          const angle = Math.random() * Math.PI * 2
+          g.particles.push({
+            pos: { x: p.pos.x + Math.cos(angle) * (20 + Math.random() * 100), y: p.pos.y + Math.sin(angle) * (20 + Math.random() * 100) },
+            vel: { x: Math.cos(angle) * 60, y: Math.sin(angle) * 60 },
+            life: 0.4 + Math.random() * 0.4, maxLife: 0.4 + Math.random() * 0.4,
+            color: '#ef4444', size: 3 + Math.random() * 4,
+          })
+        }
+        break
+      case 'admin':
+        // SYSTEM SHUTDOWN: dano contínuo em TODOS, sem escapatória
+        g.screenShake = Math.max(g.screenShake, 10)
+        g.enemies.forEach(e => {
+          e.hp -= (20 + p.level * 4) * dt
+          e.flash = 100
+        })
+        // Raios contínuos
+        if (Math.random() > 0.85) {
+          const rx = Math.random() * W
+          for (let j = 0; j < 5; j++) {
+            g.particles.push({
+              pos: { x: rx + (Math.random() - 0.5) * 15, y: (j / 5) * H },
+              vel: { x: (Math.random() - 0.5) * 40, y: 100 + Math.random() * 100 },
+              life: 0.4 + Math.random() * 0.3, maxLife: 0.4 + Math.random() * 0.3,
+              color: Math.random() > 0.5 ? '#ff00ff' : '#00ffff', size: 5 + Math.random() * 6,
+            })
+          }
+        }
+        // Power lines (attk.png) like particles
+        if (attkLoaded && attkImg && Math.random() > 0.8) {
+          for (let i = 0; i < 5; i++) {
+            const a = Math.random() * Math.PI * 2
+            g.particles.push({
+              pos: { x: p.pos.x + Math.cos(a) * (20 + Math.random() * 60), y: p.pos.y + Math.sin(a) * (20 + Math.random() * 60) },
+              vel: { x: Math.cos(a) * (80 + Math.random() * 100), y: Math.sin(a) * (80 + Math.random() * 100) },
+              life: 0.5 + Math.random() * 0.3, maxLife: 0.5 + Math.random() * 0.3,
+              color: Math.random() > 0.5 ? '#ff00ff' : '#00ffff', size: 6 + Math.random() * 5,
+            })
+          }
+        }
+        // Projéteis contínuos de todas as direções
+        if (Math.random() > 0.92) {
+          const side = Math.floor(Math.random() * 4)
+          let sx: number, sy: number, svx: number, svy: number
+          if (side === 0) { sx = -10; sy = Math.random() * H; svx = 450 + Math.random() * 150; svy = (Math.random() - 0.5) * 60 }
+          else if (side === 1) { sx = W + 10; sy = Math.random() * H; svx = -450 - Math.random() * 150; svy = (Math.random() - 0.5) * 60 }
+          else if (side === 2) { sx = Math.random() * W; sy = -10; svx = (Math.random() - 0.5) * 60; svy = 450 + Math.random() * 150 }
+          else { sx = Math.random() * W; sy = H + 10; svx = (Math.random() - 0.5) * 60; svy = -450 - Math.random() * 150 }
+          g.projectiles.push({
+            pos: { x: sx, y: sy },
+            vel: { x: svx, y: svy },
+            damage: Math.round(15 + p.level * 3), color: Math.random() > 0.5 ? '#ff00ff' : '#00ffff', size: 7 + Math.random() * 4,
+          })
+        }
+        break
+    }
   }
 
   // Spawn enemies
@@ -358,9 +551,13 @@ export function update(state: GameState, dt: number, keys: Set<string>, mouse: V
 
   // Boss check
   const phaseDef = PHASES.find(p => p.id === g.phaseId) || PHASES[0]
+  const phaseIndex = PHASES.findIndex(p => p.id === g.phaseId)
   if (!g.bossSpawned && g.killsInPhase >= phaseDef.killsForBoss) {
     g.bossSpawned = true
+    // Clear non-boss enemies so boss appears alone
+    g.enemies = g.enemies.filter(e => e.isBoss)
     const bossHp = Math.round((100 + g.wave * 20) * phaseDef.bossHpMult)
+    const pattern = Math.min(phaseIndex, 3)
     g.enemies.push({
       pos: { x: W / 2, y: -40 },
       hp: bossHp, maxHp: bossHp,
@@ -369,6 +566,8 @@ export function update(state: GameState, dt: number, keys: Set<string>, mouse: V
       type: g.wave % 4,
       xpVal: Math.round(50 + g.wave * 10),
       flash: 300, isElite: true, isBoss: true,
+      attackTimer: 0, attackCooldown: Math.max(600, 1500 - phaseIndex * 120),
+      pattern,
     })
     g.screenShake = 20
     addDamageNum(g, { x: W / 2, y: 60 }, `💀 ${phaseDef.bossName}`, '#ff0000')
@@ -396,19 +595,35 @@ export function update(state: GameState, dt: number, keys: Set<string>, mouse: V
       g.projectiles.splice(i, 1); continue
     }
     let hit = false
-    for (let j = g.enemies.length - 1; j >= 0; j--) {
-      const e = g.enemies[j]
-      const dx = proj.pos.x - e.pos.x
-      const dy = proj.pos.y - e.pos.y
-      const r = e.size + PROJ_SIZE
-      if (dx * dx + dy * dy < r * r) {
-        e.hp -= proj.damage
-        e.flash = 80
+    if (!proj.fromEnemy) {
+      for (let j = g.enemies.length - 1; j >= 0; j--) {
+        const e = g.enemies[j]
+        const dx = proj.pos.x - e.pos.x
+        const dy = proj.pos.y - e.pos.y
+        const r = e.size + PROJ_SIZE
+        if (dx * dx + dy * dy < r * r) {
+          e.hp -= proj.damage
+          e.flash = 80
+          hit = true
+          addDamageNum(g, e.pos, `${Math.round(proj.damage)}`, '#ff6688')
+          spawnParticles(g, e.pos, '#ff4466', 6, 80)
+          SFX.hit()
+          break
+        }
+      }
+    } else {
+      // Enemy projectile vs player
+      const dx = proj.pos.x - p.pos.x
+      const dy = proj.pos.y - p.pos.y
+      const r = PLAYER_SIZE + PROJ_SIZE
+      if (dx * dx + dy * dy < r * r && p.iframes <= 0) {
+        p.hp -= proj.damage
+        p.iframes = 300
         hit = true
-        addDamageNum(g, e.pos, `${Math.round(proj.damage)}`, '#ff6688')
-        spawnParticles(g, e.pos, '#ff4466', 6, 80)
+        g.screenShake = 5
+        addDamageNum(g, p.pos, `-${proj.damage}`, '#ff2244')
+        spawnParticles(g, p.pos, '#ff2244', 8, 100)
         SFX.hit()
-        break
       }
     }
     if (hit) { g.projectiles.splice(i, 1) }
@@ -434,6 +649,42 @@ export function update(state: GameState, dt: number, keys: Set<string>, mouse: V
         spawnParticles(g, p.pos, '#ff2244', 8, 100)
         e.pos.x -= (dx / dist) * 60
         e.pos.y -= (dy / dist) * 60
+      }
+    }
+
+    // Boss attacks
+    if (e.isBoss) {
+      e.attackTimer -= dt * 1000
+      if (e.attackTimer <= 0) {
+        e.attackTimer = e.attackCooldown
+        const bSpeed = 200 + g.wave * 5
+        const bDmg = Math.round((8 + g.wave * 2) * (1 + phaseIndex * 0.3))
+        const aimAngle = Math.atan2(p.pos.y - e.pos.y, p.pos.x - e.pos.x)
+
+        switch (e.pattern) {
+          case 0: // Single aimed shot
+            g.projectiles.push(makeBossProj(e.pos, aimAngle, bSpeed, bDmg, phaseDef.accent))
+            break
+          case 1: // 3-way spread
+            for (let s = -1; s <= 1; s++) {
+              g.projectiles.push(makeBossProj(e.pos, aimAngle + s * 0.3, bSpeed, bDmg, phaseDef.accent))
+            }
+            break
+          case 2: // 8-way circle burst
+            for (let a = 0; a < 8; a++) {
+              const ang = (Math.PI * 2 / 8) * a
+              g.projectiles.push(makeBossProj(e.pos, ang, bSpeed * 0.7, Math.round(bDmg * 0.7), phaseDef.enemyColors[a % 4]))
+            }
+            break
+          case 3: // Aimed + 5-way spread
+            g.projectiles.push(makeBossProj(e.pos, aimAngle, bSpeed * 1.3, Math.round(bDmg * 1.3), '#ff0000'))
+            for (let s = -2; s <= 2; s++) {
+              g.projectiles.push(makeBossProj(e.pos, aimAngle + s * 0.2, bSpeed * 0.8, bDmg, phaseDef.enemyColors[Math.abs(s) % 4]))
+            }
+            break
+        }
+        SFX.hit()
+        g.screenShake = Math.max(g.screenShake, 2)
       }
     }
 
@@ -492,6 +743,7 @@ function spawnEnemy(g: GameState) {
     size: Math.round((ENEMY_BASE_SIZE + type * 3) * (isElite ? 1.4 : 1)),
     type, xpVal: Math.round((5 + type * 3 + g.wave) * (isElite ? 3 : 1)),
     flash: isElite ? 200 : 0, isElite, isBoss: false,
+    attackTimer: 0, attackCooldown: 0, pattern: 0,
   })
 }
 
@@ -499,14 +751,14 @@ function shoot(g: GameState, mouse: Vec2) {
   const p = g.player
   const ch = g.char
   if (p.shootTimer > 0) return
-  const rateBonus = getStat(p.upgrades, 'fireRate')
+  const rateBonus = getStat(p.upgrades, 'rate')
   p.shootTimer = Math.max(60, ch.fireRate + rateBonus * 20)
   const dx = mouse.x - p.pos.x
   const dy = mouse.y - p.pos.y
   const dist = Math.sqrt(dx * dx + dy * dy) || 1
   const nx = dx / dist
   const ny = dy / dist
-  const dmgBonus = getStat(p.upgrades, 'damage')
+  const dmgBonus = getStat(p.upgrades, 'dmg')
   const dmg = ch.baseDamage + dmgBonus * 3 + Math.floor(p.level / 2)
   const rank = getRank(p.rankPoints)
   const finalDmg = Math.round(dmg * rank.mult)
@@ -552,6 +804,33 @@ function shoot(g: GameState, mouse: Vec2) {
     g.screenShake = 3
     spawnParticles(g, p.pos, '#f87171', 10, 120)
     SFX.bladeSlash()
+  } else if (ch.id === 'admin') {
+    const speed = 600
+    const count = 3
+    const baseAngle = Math.atan2(ny, nx)
+    for (let i = 0; i < count; i++) {
+      const spread = (i - (count - 1) / 2) * 0.12
+      const a = baseAngle + spread
+      g.projectiles.push({
+        pos: { x: p.pos.x + Math.cos(a) * 8, y: p.pos.y + Math.sin(a) * 8 },
+        vel: { x: Math.cos(a) * speed, y: Math.sin(a) * speed },
+        damage: Math.round(finalDmg * 1.5), color: '#ff00ff', size: 8,
+      })
+    }
+    g.screenShake = 4
+    spawnParticles(g, p.pos, '#ff00ff', 8, 150)
+    // Power line visual (attk.png)
+    if (attkLoaded && attkImg) {
+      for (let i = 0; i < 3; i++) {
+        g.particles.push({
+          pos: { x: p.pos.x + (Math.random() - 0.5) * 20, y: p.pos.y + (Math.random() - 0.5) * 20 },
+          vel: { x: nx * 100 + (Math.random() - 0.5) * 50, y: ny * 100 + (Math.random() - 0.5) * 50 },
+          life: 0.3 + Math.random() * 0.2, maxLife: 0.3 + Math.random() * 0.2,
+          color: '#ff00ff', size: 6 + Math.random() * 4,
+        })
+      }
+    }
+    SFX.shoot()
   }
 }
 
@@ -574,7 +853,7 @@ function onEnemyKilled(g: GameState, e: Enemy) {
   p.comboTimer = 1500
 
   // Super charge
-  const superRateBonus = getStat(p.upgrades, 'superRate')
+  const superRateBonus = getStat(p.upgrades, 'super')
   p.superCharge = Math.min(SUPER_MAX, p.superCharge + (e.isBoss ? 50 : e.isElite ? 8 : 3) * (1 + superRateBonus * 0.1))
 
   if (e.isBoss) {
@@ -591,7 +870,7 @@ function onEnemyKilled(g: GameState, e: Enemy) {
   if (p.xp >= XP_PER_LEVEL * p.level) {
     p.xp -= XP_PER_LEVEL * p.level
     p.level++
-    const hpBonus = getStat(p.upgrades, 'maxHp')
+    const hpBonus = getStat(p.upgrades, 'hp')
     p.maxHp = g.char.hp + hpBonus * 10 + p.level * 5
     p.hp = Math.min(p.hp + 30, p.maxHp)
     g.screenShake = 8
@@ -612,7 +891,7 @@ export function useSkill(g: GameState, slot: number) {
   g.skillCooldowns[slot] = skill.cooldown
 
   const rank = getRank(p.rankPoints)
-  const dmgBonus = getStat(p.upgrades, 'damage')
+  const dmgBonus = getStat(p.upgrades, 'dmg')
   const baseDmg = skill.damage + dmgBonus * 2 + p.level
   const finalDmg = Math.round(baseDmg * rank.mult)
   SFX.skillUse()
@@ -756,6 +1035,103 @@ export function useSkill(g: GameState, slot: number) {
       }
       addDamageNum(g, { x: p.pos.x, y: p.pos.y - 20 }, '🌩️ ARC STORM', '#6366f1')
       break
+    // === Admin skills ===
+    case 'omni':
+      p.iframes = 3000
+      p.hp = Math.min(p.hp + 30, p.maxHp)
+      spawnParticles(g, p.pos, '#00ffff', 40, 180)
+      if (attkLoaded && attkImg) {
+        for (let i = 0; i < 10; i++) {
+          const a = Math.random() * Math.PI * 2
+          g.particles.push({
+            pos: { x: p.pos.x, y: p.pos.y },
+            vel: { x: Math.cos(a) * (100 + Math.random() * 100), y: Math.sin(a) * (100 + Math.random() * 100) },
+            life: 0.5 + Math.random() * 0.3, maxLife: 0.5 + Math.random() * 0.3,
+            color: '#00ffff', size: 5 + Math.random() * 5,
+          })
+        }
+      }
+      addDamageNum(g, p.pos, '🌀 OMNISHIELD', '#00ffff')
+      break
+    case 'annihilate':
+      g.screenShake = 15
+      spawnParticles(g, p.pos, '#ff00ff', 60, 250)
+      g.enemies.forEach(e => {
+        const dmg = Math.round(finalDmg * 2.5)
+        e.hp -= dmg
+        e.flash = 250
+        addDamageNum(g, e.pos, `💀 ${dmg}`, '#ff00ff')
+        spawnParticles(g, e.pos, '#ff00ff', 15, 150)
+        // Power line at enemy
+        if (attkLoaded && attkImg) {
+          for (let k = 0; k < 3; k++) {
+            g.particles.push({
+              pos: { x: e.pos.x + (Math.random() - 0.5) * 30, y: e.pos.y + (Math.random() - 0.5) * 30 },
+              vel: { x: (Math.random() - 0.5) * 150, y: (Math.random() - 0.5) * 150 },
+              life: 0.4 + Math.random() * 0.3, maxLife: 0.4 + Math.random() * 0.3,
+              color: '#ff00ff', size: 6 + Math.random() * 5,
+            })
+          }
+        }
+      })
+      addDamageNum(g, { x: p.pos.x, y: p.pos.y - 30 }, '☠️ ANNIHILATE', '#ff00ff')
+      break
+    case 'judgment':
+      g.screenShake = 12
+      g.enemies.forEach(e => {
+        const dx = e.pos.x - p.pos.x
+        const dy = e.pos.y - p.pos.y
+        const dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist < 600 && Math.abs(dy) < 120) {
+          const dmg = Math.round(finalDmg * 1.8)
+          e.hp -= dmg
+          e.flash = 200
+          addDamageNum(g, e.pos, `${dmg}`, '#ffff00')
+          spawnParticles(g, e.pos, '#ffff00', 15, 160)
+        }
+      })
+      // Lightning visual
+      if (attkLoaded && attkImg) {
+        for (let i = 0; i < 8; i++) {
+          g.particles.push({
+            pos: { x: p.pos.x + (Math.random() - 0.5) * 100, y: p.pos.y - 100 + Math.random() * 200 },
+            vel: { x: (Math.random() - 0.5) * 80, y: (Math.random() - 0.5) * 80 },
+            life: 0.5 + Math.random() * 0.3, maxLife: 0.5 + Math.random() * 0.3,
+            color: '#ffff00', size: 5 + Math.random() * 5,
+          })
+        }
+      }
+      addDamageNum(g, { x: p.pos.x, y: p.pos.y - 40 }, '⚡ JUDGMENT BEAM', '#ffff00')
+      break
+    case 'chaos':
+      g.screenShake = 8
+      spawnParticles(g, p.pos, '#ff8800', 40, 220)
+      g.enemies.forEach(e => {
+        const dx = e.pos.x - p.pos.x
+        const dy = e.pos.y - p.pos.y
+        const dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist < 200) {
+          e.hp -= finalDmg
+          e.flash = 180
+          addDamageNum(g, e.pos, `${finalDmg}`, '#ff8800')
+          spawnParticles(g, e.pos, '#ff8800', 10, 120)
+          e.pos.x += (dx / dist) * 250
+          e.pos.y += (dy / dist) * 250
+        }
+      })
+      if (attkLoaded && attkImg) {
+        for (let i = 0; i < 12; i++) {
+          const a = Math.random() * Math.PI * 2
+          g.particles.push({
+            pos: { x: p.pos.x + Math.cos(a) * (20 + Math.random() * 30), y: p.pos.y + Math.sin(a) * (20 + Math.random() * 30) },
+            vel: { x: Math.cos(a) * (150 + Math.random() * 100), y: Math.sin(a) * (150 + Math.random() * 100) },
+            life: 0.5 + Math.random() * 0.3, maxLife: 0.5 + Math.random() * 0.3,
+            color: '#ff8800', size: 6 + Math.random() * 5,
+          })
+        }
+      }
+      addDamageNum(g, { x: p.pos.x, y: p.pos.y - 20 }, '🔮 CHAOS ORB', '#ff8800')
+      break
   }
 }
 
@@ -769,32 +1145,123 @@ export function useSuper(g: GameState) {
   p.superTimer = 2000
   g.screenShake = 15
   const ch = g.char
+  const rank = getRank(p.rankPoints)
+  const baseDmg = Math.round((40 + p.level * 5) * rank.mult)
 
   // Big initial burst
   spawnParticles(g, p.pos, ch.color, 60, 300)
-  for (let i = 0; i < 40; i++) {
-    const angle = Math.random() * Math.PI * 2
-    const dist = Math.random() * 500
-    g.particles.push({
-      pos: { x: W / 2 + Math.cos(angle) * dist, y: H / 2 + Math.sin(angle) * dist },
-      vel: { x: (Math.random() - 0.5) * 200, y: (Math.random() - 0.5) * 200 },
-      life: 0.8 + Math.random() * 0.6,
-      maxLife: 0.8 + Math.random() * 0.6,
-      color: ch.color,
-      size: 4 + Math.random() * 6,
-    })
+
+  switch (ch.id) {
+    case 'hacker':
+      // CODE RAIN: initial burst + code particles everywhere
+      for (let i = 0; i < 30; i++) {
+        const rx = Math.random() * W
+        const ry = -20 - Math.random() * 100
+        g.projectiles.push({
+          pos: { x: rx, y: ry },
+          vel: { x: (Math.random() - 0.5) * 40, y: 250 + Math.random() * 150 },
+          damage: Math.round(baseDmg * 0.3), color: '#00ff88', size: 3,
+        })
+      }
+      g.enemies.forEach(e => {
+        e.hp -= Math.round(baseDmg * 0.5)
+        e.flash = 300
+        addDamageNum(g, e.pos, `${Math.round(baseDmg * 0.5)}`, '#00ff88')
+        spawnParticles(g, e.pos, '#00ff88', 10, 100)
+      })
+      break
+    case 'mage':
+      // VOID RIFT: suck enemies toward center + explosion
+      g.enemies.forEach(e => {
+        e.hp -= Math.round(baseDmg * 0.3)
+        e.flash = 300
+        addDamageNum(g, e.pos, `${Math.round(baseDmg * 0.3)}`, '#a78bfa')
+        spawnParticles(g, e.pos, '#7c3aed', 8, 80)
+        const dx = W / 2 - e.pos.x
+        const dy = H / 2 - e.pos.y
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1
+        e.pos.x += (dx / dist) * 200
+        e.pos.y += (dy / dist) * 200
+      })
+      for (let i = 0; i < 50; i++) {
+        const angle = Math.random() * Math.PI * 2
+        const rad = Math.random() * 300
+        g.particles.push({
+          pos: { x: W / 2 + Math.cos(angle) * rad, y: H / 2 + Math.sin(angle) * rad },
+          vel: { x: -Math.cos(angle) * (50 + Math.random() * 100), y: -Math.sin(angle) * (50 + Math.random() * 100) },
+          life: 0.8 + Math.random() * 0.5, maxLife: 0.8 + Math.random() * 0.5,
+          color: ch.color, size: 4 + Math.random() * 5,
+        })
+      }
+      break
+    case 'blade':
+      // BLOOD MOON: massive blade wave projectiles across the map
+      for (let wave = 0; wave < 6; wave++) {
+        const angle = (Math.PI * 2 / 6) * wave
+        g.projectiles.push({
+          pos: { x: p.pos.x, y: p.pos.y },
+          vel: { x: Math.cos(angle) * 350, y: Math.sin(angle) * 350 },
+          damage: Math.round(baseDmg * 0.4), color: '#ef4444', size: 10,
+        })
+      }
+      g.enemies.forEach(e => {
+        e.hp -= Math.round(baseDmg * 0.6)
+        e.flash = 300
+        addDamageNum(g, e.pos, `${Math.round(baseDmg * 0.6)}`, '#ef4444')
+        spawnParticles(g, e.pos, '#ef4444', 12, 120)
+      })
+      break
+    case 'admin':
+      // SYSTEM SHUTDOWN: aniquilação total sem escapatória
+      g.screenShake = 30
+      // 1. Dano instantâneo em TODOS os inimigos (sem range check)
+      g.enemies.forEach(e => {
+        e.hp -= Math.round(baseDmg * 3)
+        e.flash = 600
+        addDamageNum(g, e.pos, `💀 ${Math.round(baseDmg * 3)}`, '#ff00ff')
+        spawnParticles(g, e.pos, '#ff00ff', 25, 250)
+      })
+      // 2. Raios gigantescos descendo do céu em toda a tela
+      for (let i = 0; i < 12; i++) {
+        const rx = Math.random() * W
+        for (let j = 0; j < 8; j++) {
+          g.particles.push({
+            pos: { x: rx + (Math.random() - 0.5) * 20, y: (j / 8) * H },
+            vel: { x: (Math.random() - 0.5) * 30, y: 50 + Math.random() * 80 },
+            life: 0.6 + Math.random() * 0.4, maxLife: 0.6 + Math.random() * 0.4,
+            color: Math.random() > 0.5 ? '#ff00ff' : '#00ffff', size: 6 + Math.random() * 8,
+          })
+        }
+      }
+      // 3. Chuva de projéteis de todos os lados (sem escapatória)
+      for (let side = 0; side < 4; side++) {
+        for (let i = 0; i < 25; i++) {
+          let sx: number, sy: number, svx: number, svy: number
+          if (side === 0) { sx = -20; sy = Math.random() * H; svx = 500 + Math.random() * 300; svy = (Math.random() - 0.5) * 100 }
+          else if (side === 1) { sx = W + 20; sy = Math.random() * H; svx = -500 - Math.random() * 300; svy = (Math.random() - 0.5) * 100 }
+          else if (side === 2) { sx = Math.random() * W; sy = -20; svx = (Math.random() - 0.5) * 100; svy = 500 + Math.random() * 300 }
+          else { sx = Math.random() * W; sy = H + 20; svx = (Math.random() - 0.5) * 100; svy = -500 - Math.random() * 300 }
+          g.projectiles.push({
+            pos: { x: sx, y: sy },
+            vel: { x: svx, y: svy },
+            damage: Math.round(baseDmg * 0.4), color: Math.random() > 0.5 ? '#ff00ff' : '#00ffff', size: 6 + Math.random() * 4,
+          })
+        }
+      }
+      // 4. Partículas de atk (power lines) se disponíveis
+      if (attkLoaded && attkImg) {
+        for (let i = 0; i < 30; i++) {
+          g.particles.push({
+            pos: { x: Math.random() * W, y: Math.random() * H },
+            vel: { x: (Math.random() - 0.5) * 200, y: (Math.random() - 0.5) * 200 },
+            life: 1 + Math.random() * 0.5, maxLife: 1 + Math.random() * 0.5,
+            color: i % 2 === 0 ? '#ff00ff' : '#00ffff', size: 8 + Math.random() * 8,
+          })
+        }
+      }
+      spawnParticles(g, p.pos, '#ff00ff', 100, 500)
+      break
   }
-
-  const rank = getRank(p.rankPoints)
-  const superDmg = Math.round((40 + p.level * 5) * rank.mult)
-
-  // Damage all enemies
-  g.enemies.forEach(e => {
-    e.hp -= superDmg
-    e.flash = 300
-    addDamageNum(g, e.pos, `${superDmg}`, '#ffffff')
-    spawnParticles(g, e.pos, '#ffffff', 15, 150)
-  })
 
   addDamageNum(g, { x: W / 2, y: 50 }, `🔥 ${ch.superName} 🔥`, ch.color)
   SFX.superActivate()
@@ -822,8 +1289,16 @@ function addDamageNum(g: GameState, pos: Vec2, text: string, color: string) {
   })
 }
 
+function makeBossProj(from: Vec2, angle: number, speed: number, damage: number, color: string): Projectile {
+  return {
+    pos: { x: from.x, y: from.y },
+    vel: { x: Math.cos(angle) * speed, y: Math.sin(angle) * speed },
+    damage, color, size: 6, fromEnemy: true,
+  }
+}
+
 export function getCurrentPhase(g: GameState) {
-  return PHASES.find(p => p.id === g.phaseId) || PHASES[0]
+  return getPhaseById(g.phaseId)
 }
 
 // ==================== RENDER ====================
@@ -838,9 +1313,8 @@ export function render(state: GameState, ctx: CanvasRenderingContext2D) {
     ctx.translate((Math.random() - 0.5) * shake * 2, (Math.random() - 0.5) * shake * 2)
   }
 
-  // Background
-  ctx.fillStyle = phase.bg
-  ctx.fillRect(0, 0, W, H)
+  // Background (uses bg-fase1.jpg for phase 1, procedural for others)
+  drawBackground(ctx, g.phaseId, phase, W, H)
 
   // Grid
   ctx.strokeStyle = phase.grid
@@ -893,10 +1367,15 @@ export function render(state: GameState, ctx: CanvasRenderingContext2D) {
 
   // Projectiles
   g.projectiles.forEach(proj => {
-    ctx.fillStyle = proj.color
-    ctx.fillRect(Math.round(proj.pos.x - proj.size / 2), Math.round(proj.pos.y - proj.size / 2), proj.size, proj.size)
-    ctx.fillStyle = proj.color + '40'
-    ctx.fillRect(Math.round(proj.pos.x - proj.size), Math.round(proj.pos.y - proj.size), proj.size * 2, proj.size * 2)
+    if (proj.color === '#ff00ff' && attkLoaded && attkImg) {
+      const sz = proj.size * 3
+      ctx.drawImage(attkImg, Math.round(proj.pos.x - sz / 2), Math.round(proj.pos.y - sz / 2), sz, sz)
+    } else {
+      ctx.fillStyle = proj.color
+      ctx.fillRect(Math.round(proj.pos.x - proj.size / 2), Math.round(proj.pos.y - proj.size / 2), proj.size, proj.size)
+      ctx.fillStyle = proj.color + '40'
+      ctx.fillRect(Math.round(proj.pos.x - proj.size), Math.round(proj.pos.y - proj.size), proj.size * 2, proj.size * 2)
+    }
   })
 
   // Player
@@ -931,7 +1410,7 @@ export function render(state: GameState, ctx: CanvasRenderingContext2D) {
 
     const flash = p.iframes > 0 && Math.floor(Date.now() / 80) % 2 === 0
     const drawFn = DRAW_FN[g.char.id] || drawHacker
-    drawFn(ctx, p.pos.x, p.pos.y, p.dir, flash)
+    drawFn(ctx, p.pos.x, p.pos.y, p.dir, flash, p.shootTimer > 0, p.superActive)
   }
 
   // Damage numbers

@@ -1,6 +1,9 @@
 import { useRef, useEffect, useCallback, useState } from 'react'
 import { createGameState, update, render, useSkill, useSuper, getCurrentPhase, W, H, type Enemy } from './game/engine'
-import { CHARACTERS, SHOP_ITEMS, getRank, PHASES } from './game/defs'
+import { CHARACTERS } from './game/characters'
+import { SHOP_ITEMS } from './game/shop'
+import { getRank, getPhase, PHASES, RANKS } from './game/maps'
+import { SECRET_COMMAND } from './game/characters'
 import { SFX, initAudio, startMusic, getVolumes, setSfxVolume, setMusicVolume } from './game/sounds'
 import './Game.css'
 
@@ -35,7 +38,9 @@ export default function Game() {
   const joystickAnchor = useRef({ x: 0, y: 0 })
   const joystickDir = useRef({ x: 0, y: 0 })
   const touchShoot = useRef(false)
+  const shootTouchIds = useRef<Set<number>>(new Set())
   const mouseFromMouse = useRef(false)
+  const pauseOpenRef = useRef(false)
   const [isLandscape, setIsLandscape] = useState(true)
   const isTouchDevice = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0)
   const [screen, setScreen] = useState<'menu' | 'playing'>('menu')
@@ -43,12 +48,17 @@ export default function Game() {
     hp: 100, maxHp: 100, xp: 0, level: 1, kills: 0, wave: 1,
     score: 0, credits: 0, rankPoints: 0, rankLabel: 'D', rankMult: 1,
     gameOver: false, cooldowns: [0, 0, 0], superCharge: 0, superActive: false,
-    combo: 0, playerLevel: 1, phaseName: 'NEON MATRIX', killsForBoss: 20, killsInPhase: 0, bossActive: false,
+    combo: 0, playerLevel: 1, phaseName: 'RUÍNAS DA MATRIZ', killsForBoss: 20, killsInPhase: 0, bossActive: false,
   })
   const [selectedChar, setSelectedChar] = useState(0)
   const [savedProgress, setSavedProgress] = useState<Record<string, SaveData>>(loadSave)
   const [shopOpen, setShopOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [pauseOpen, setPauseOpen] = useState(false)
+  const [adminOpen, setAdminOpen] = useState(false)
+  const [adminInput, setAdminInput] = useState('')
+  const [adminUnlocked, setAdminUnlocked] = useState(() => localStorage.getItem('admin_unlocked') === '1')
+  const [adminError, setAdminError] = useState(false)
   const [volumes, setVolumes] = useState(getVolumes())
   const [, setShopTrigger] = useState(0)
 
@@ -59,6 +69,9 @@ export default function Game() {
     window.addEventListener('resize', check)
     return () => window.removeEventListener('resize', check)
   }, [])
+
+  // Keep ref in sync
+  useEffect(() => { pauseOpenRef.current = pauseOpen }, [pauseOpen])
 
   const saveGame = useCallback(() => {
     const g = gameRef.current
@@ -90,15 +103,18 @@ export default function Game() {
       kills: 0, wave: 1, score: 0, credits: 0, rankPoints: 0,
       rankLabel: 'D', rankMult: 1, gameOver: false, cooldowns: [0,0,0],
       superCharge: 0, superActive: false, combo: 0, playerLevel: 1,
-      phaseName: 'NEON MATRIX', killsForBoss: 20, killsInPhase: 0, bossActive: false,
+      phaseName: 'RUÍNAS DA MATRIZ', killsForBoss: 20, killsInPhase: 0, bossActive: false,
     }))
+    setPauseOpen(false)
   }, [])
 
   const startGame = useCallback(() => {
     initAudio()
     startMusic()
     SFX.menuConfirm()
-    const charId = CHARACTERS[selectedChar].id
+    const visibleChars = CHARACTERS.filter(c => c.id !== 'admin' || adminUnlocked)
+    const safeIdx = Math.min(selectedChar, visibleChars.length - 1)
+    const charId = visibleChars[safeIdx].id
     const g = createGameState(charId)
     const saved = savedProgress[charId]
     if (saved) {
@@ -124,10 +140,11 @@ export default function Game() {
       rankLabel: getRank(g.player.rankPoints).label, rankMult: getRank(g.player.rankPoints).mult,
       gameOver: false, cooldowns: [0, 0, 0], superCharge: 0, superActive: false,
       combo: 0, playerLevel: g.player.level,
-      phaseName: 'NEON MATRIX', killsForBoss: 20, killsInPhase: 0, bossActive: false,
+      phaseName: 'RUÍNAS DA MATRIZ', killsForBoss: 20, killsInPhase: 0, bossActive: false,
     })
     setScreen('playing')
     setShopOpen(false)
+    setPauseOpen(false)
   }, [selectedChar, savedProgress])
 
   useEffect(() => {
@@ -144,12 +161,18 @@ export default function Game() {
 
       const g = gameRef.current
 
-      // Touch joystick → keys
-      const jd = joystickDir.current
-      if (jd.x < -0.3) keys.current.add('a') else keys.current.delete('a')
-      if (jd.x > 0.3) keys.current.add('d') else keys.current.delete('d')
-      if (jd.y < -0.3) keys.current.add('w') else keys.current.delete('w')
-      if (jd.y > 0.3) keys.current.add('s') else keys.current.delete('s')
+      // Auto-pause on portrait for mobile
+      if (isTouchDevice && !isLandscape) { g.paused = true }
+      else if (!pauseOpenRef.current && g.paused && !g.gameOver) { g.paused = false }
+
+      // Touch joystick → keys (only when joystick is active)
+      if (joystickTouchId.current >= 0) {
+        const jd = joystickDir.current
+        if (jd.x < -0.3) { keys.current.add('a') } else { keys.current.delete('a') }
+        if (jd.x > 0.3) { keys.current.add('d') } else { keys.current.delete('d') }
+        if (jd.y < -0.3) { keys.current.add('w') } else { keys.current.delete('w') }
+        if (jd.y > 0.3) { keys.current.add('s') } else { keys.current.delete('s') }
+      }
 
       // Touch shoot → auto-aim at nearest enemy
       const isMobileShooting = touchShoot.current && g.enemies.length > 0 && !g.gameOver
@@ -197,10 +220,67 @@ export default function Game() {
       frameRef.current = requestAnimationFrame(loop)
     }
 
+    // Touch controls
+    const onTouchStart = (e: TouchEvent) => {
+      e.preventDefault()
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i]
+        const rect = canvas.getBoundingClientRect()
+        const tx = (t.clientX - rect.left) * (W / rect.width)
+        if (tx < W / 2) {
+          // Left side → joystick
+          joystickTouchId.current = t.identifier
+          joystickAnchor.current = { x: t.clientX, y: t.clientY }
+          joystickDir.current = { x: 0, y: 0 }
+        } else {
+          // Right side → shoot
+          shootTouchIds.current.add(t.identifier)
+          touchShoot.current = true
+        }
+      }
+    }
+    const onTouchMove = (e: TouchEvent) => {
+      e.preventDefault()
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i]
+        if (t.identifier === joystickTouchId.current) {
+          const dx = t.clientX - joystickAnchor.current.x
+          const dy = t.clientY - joystickAnchor.current.y
+          const maxDist = 80
+          const clamp = Math.min(1, Math.sqrt(dx * dx + dy * dy) / maxDist)
+          const angle = Math.atan2(dy, dx)
+          joystickDir.current = {
+            x: Math.cos(angle) * clamp,
+            y: Math.sin(angle) * clamp,
+          }
+        }
+      }
+    }
+    const onTouchEnd = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i]
+        if (t.identifier === joystickTouchId.current) {
+          joystickTouchId.current = -1
+          joystickDir.current = { x: 0, y: 0 }
+        }
+        shootTouchIds.current.delete(t.identifier)
+        touchShoot.current = shootTouchIds.current.size > 0
+      }
+    }
+    const onTouchCancel = () => {
+      joystickTouchId.current = -1
+      joystickDir.current = { x: 0, y: 0 }
+      shootTouchIds.current.clear()
+      touchShoot.current = false
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
       keys.current.add(e.key.toLowerCase())
       if (e.key === ' ') e.preventDefault()
-      if (e.key === 'Escape') { goToMenu(); return }
+      if (e.key === 'Escape') {
+        setPauseOpen(p => { gameRef.current.paused = !p; return !p })
+        return
+      }
       const g = gameRef.current
 
       if (e.key === 'b' || e.key === 'B') {
@@ -212,8 +292,9 @@ export default function Game() {
 
       if (!g.gameOver && !g.paused) {
         if (e.key === 'q') useSkill(g, 0)
-        if (e.key === 'w') useSkill(g, 1)
+        if (e.key === ' ') useSkill(g, 1)
         if (e.key === 'e') useSkill(g, 2)
+        if (e.key === 'r' || e.key === 'R') useSkill(g, 3)
         if (e.key === 'f' || e.key === 'F') useSuper(g)
       }
 
@@ -239,6 +320,10 @@ export default function Game() {
     canvas.addEventListener('mousedown', onMouseDown)
     canvas.addEventListener('mouseup', onMouseUp)
     canvas.addEventListener('contextmenu', onContextMenu)
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false })
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false })
+    canvas.addEventListener('touchend', onTouchEnd)
+    canvas.addEventListener('touchcancel', onTouchCancel)
 
     lastTime.current = performance.now()
     frameRef.current = requestAnimationFrame(loop)
@@ -251,6 +336,10 @@ export default function Game() {
       canvas.removeEventListener('mousedown', onMouseDown)
       canvas.removeEventListener('mouseup', onMouseUp)
       canvas.removeEventListener('contextmenu', onContextMenu)
+      canvas.removeEventListener('touchstart', onTouchStart)
+      canvas.removeEventListener('touchmove', onTouchMove)
+      canvas.removeEventListener('touchend', onTouchEnd)
+      canvas.removeEventListener('touchcancel', onTouchCancel)
     }
   }, [screen, resetGame, goToMenu])
 
@@ -266,7 +355,7 @@ export default function Game() {
     g.player.credits -= cost
     g.player.upgrades[itemId] = level + 1
     if (itemId === 'hp') {
-      const hpBonus = getUpgrade(g.player.upgrades, 'maxHp')
+      const hpBonus = getUpgrade(g.player.upgrades, 'hp')
       g.player.maxHp = g.char.hp + hpBonus * 10 + g.player.level * 5
       g.player.hp = Math.min(g.player.hp + 15, g.player.maxHp)
     }
@@ -287,66 +376,206 @@ export default function Game() {
   }, [])
 
   if (screen === 'menu') {
+    const visibleChars = CHARACTERS.filter(c => c.id !== 'admin' || adminUnlocked)
+    const safeIdx = Math.min(selectedChar, visibleChars.length - 1)
+    const selChar = visibleChars[safeIdx]
+    const saveData = savedProgress[selChar.id]
+    const savedRank = saveData ? getRank(saveData.rankPoints) : getRank(0)
+    const savedPhase = saveData ? getPhase(savedRank.label, saveData.level) : PHASES[0]
+    const currentPhaseIdx = PHASES.findIndex(p => p.id === savedPhase.id)
+
+    const submitAdmin = () => {
+      if (adminInput.trim().toUpperCase() === SECRET_COMMAND) {
+        setAdminUnlocked(true)
+        localStorage.setItem('admin_unlocked', '1')
+        setAdminOpen(false)
+        setAdminInput('')
+        setAdminError(false)
+      } else {
+        setAdminError(true)
+        setTimeout(() => setAdminError(false), 1500)
+      }
+    }
+
     return (
       <div className="menu-screen">
         <div className="menu-bg" />
         <div className="menu-content">
-          <h1 className="menu-title">
-            <span className="menu-glitch">HACKER</span>
-            <span className="menu-sub">RPG</span>
-          </h1>
-          <p className="menu-desc">Escolha seu personagem</p>
+          <div className="menu-layout">
+            {/* LEFT COLUMN */}
+            <div className="menu-left">
+              <h1 className="menu-title">
+                <span className="menu-glitch">HACKER</span>
+                <span className="menu-sub">RPG</span>
+              </h1>
 
-          <div className="char-select">
-            {CHARACTERS.map((ch, i) => (
-              <button
-                key={ch.id}
-                className={`char-card ${i === selectedChar ? 'selected' : ''}`}
-                style={{ '--char-color': ch.color } as React.CSSProperties}
-                onClick={() => { setSelectedChar(i); SFX.menuSelect() }}
-              >
-                <div className="char-preview" style={{ background: ch.colorDark }}>
-                  <div className="char-pixel" style={{ background: ch.color }}>
-                    <div className="char-eye" />
-                    <div className="char-eye right" />
-                  </div>
-                </div>
-                <div className="char-info">
-                  <h3 style={{ color: ch.color }}>{ch.name}</h3>
-                  <p>{ch.desc}</p>
-                  <div className="char-stats">
-                    <span>HP {ch.hp}</span>
-                    <span>DMG {ch.baseDamage}</span>
-                    <span>SPD {ch.speed}</span>
-                  </div>
-                  <div className="char-skills-preview">
-                    {ch.skills.map(s => (
-                      <span key={s.id} className="char-skill-icon" title={s.name} style={{ color: s.color }}>
-                        {s.icon}
-                      </span>
-                    ))}
-                    <span className="char-skill-icon super-icon" title={ch.superName} style={{ color: ch.color }}>
-                      ★
-                    </span>
-                  </div>
-                  {savedProgress[ch.id] && (
-                    <div className="char-saved">
-                      Lv.{savedProgress[ch.id].level} · Wave {savedProgress[ch.id].wave} · ●{savedProgress[ch.id].credits}
+              <div className="char-select">
+                {visibleChars.map((ch, i) => (
+                  <button
+                    key={ch.id}
+                    className={`char-card ${i === safeIdx ? 'selected' : ''}`}
+                    style={{ '--char-color': ch.color } as React.CSSProperties}
+                    onClick={() => { setSelectedChar(i); SFX.menuSelect() }}
+                  >
+                    <div className="char-preview" style={{ background: ch.colorDark }}>
+                      <div className="char-pixel" style={{ background: ch.color }}>
+                        <div className="char-eye" />
+                        <div className="char-eye right" />
+                      </div>
                     </div>
-                  )}
-                </div>
+                    <div className="char-info">
+                      <h3 style={{ color: ch.color }}>{ch.name}</h3>
+                      <p>{ch.desc}</p>
+                      <div className="char-stats">
+                        <span>HP {ch.hp}</span>
+                        <span>DMG {ch.baseDamage}</span>
+                        <span>SPD {ch.speed}</span>
+                      </div>
+                      <div className="char-skills-preview">
+                        {ch.skills.map(s => (
+                          <span key={s.id} className="char-skill-icon" title={s.name} style={{ color: s.color }}>
+                            {s.icon}
+                          </span>
+                        ))}
+                        <span className="char-skill-icon super-icon" title={ch.superName} style={{ color: ch.color }}>
+                          ★
+                        </span>
+                      </div>
+                      {saveData && (
+                        <div className="char-saved">
+                          Lv.{saveData.level} · Wave {saveData.wave} · ●{saveData.credits}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              <button className="start-btn" onClick={startGame} style={{ '--accent': selChar.color } as React.CSSProperties}>
+                {saveData ? '▶ CONTINUAR' : '▶ INICIAR MISSÃO'}
               </button>
-            ))}
+            </div>
+
+            {/* RIGHT COLUMN */}
+            <div className="menu-right">
+              {/* Character Header */}
+              <div className="char-detail-header" style={{ color: selChar.color }}>
+                <div className="char-detail-avatar" style={{ background: selChar.colorDark }}>
+                  <div className="char-pixel-lg" style={{ background: selChar.color }}>
+                    <div className="char-eye-lg" />
+                    <div className="char-eye-lg right" />
+                  </div>
+                </div>
+                <div>
+                  <h2 className="char-detail-name">{selChar.name}</h2>
+                  <span className="char-detail-rank" style={{ color: savedRank.label === 'SSS' ? '#ffdd00' : savedRank.label === 'SS' ? '#ff8800' : savedRank.label === 'S' ? '#ff4488' : '#00ff88' }}>
+                    [{savedRank.label}] x{savedRank.mult.toFixed(1)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="char-detail-stats">
+                <div className="detail-row"><span className="detail-label">FASE ATUAL</span><span className="detail-value" style={{ color: '#ffdd00' }}>{savedPhase.name}</span></div>
+                {saveData ? (
+                  <>
+                    <div className="detail-row"><span className="detail-label">Nível</span><span className="detail-value">{saveData.level}</span></div>
+                    <div className="detail-row"><span className="detail-label">Wave</span><span className="detail-value">{saveData.wave}</span></div>
+                    <div className="detail-row"><span className="detail-label">Kills</span><span className="detail-value">{saveData.kills}</span></div>
+                    <div className="detail-row"><span className="detail-label">Score</span><span className="detail-value">{saveData.score}</span></div>
+                    <div className="detail-row"><span className="detail-label">Créditos</span><span className="detail-value" style={{ color: '#ffdd44' }}>● {saveData.credits}</span></div>
+                  </>
+                ) : (
+                  <div className="detail-row"><span className="detail-label" style={{ opacity: 0.4 }}>Novo personagem</span></div>
+                )}
+              </div>
+
+              <div className="char-detail-divider" />
+
+              <div className="char-detail-base-stats">
+                <h4>Stats Base</h4>
+                <div className="detail-row"><span className="detail-label">❤️ HP</span><span className="detail-value">{selChar.hp}</span></div>
+                <div className="detail-row"><span className="detail-label">⚡ Dano</span><span className="detail-value">{selChar.baseDamage}</span></div>
+                <div className="detail-row"><span className="detail-label">💨 Velocidade</span><span className="detail-value">{selChar.speed}</span></div>
+                <div className="detail-row"><span className="detail-label">🔫 Cadência</span><span className="detail-value">{selChar.fireRate}ms</span></div>
+              </div>
+
+              <div className="char-detail-divider" />
+
+              <h3 className="panel-title">▸ FASES</h3>
+              <div className="roadmap-list">
+                {PHASES.map((ph, i) => {
+                  let status: string, icon: string, style: React.CSSProperties
+                  if (i < currentPhaseIdx) {
+                    status = 'done'; icon = '✓'; style = { color: '#00ff88' }
+                  } else if (i === currentPhaseIdx) {
+                    status = 'current'; icon = '⏳'; style = { color: '#ffdd00' }
+                  } else {
+                    status = 'locked'; icon = '🔒'; style = { color: 'rgba(255,255,255,0.15)' }
+                  }
+                  return (
+                    <div key={ph.id} className={`roadmap-item ${status}`} style={style}>
+                      <span className="roadmap-icon">{icon}</span>
+                      <div className="roadmap-info">
+                        <span className="roadmap-name">{ph.name}</span>
+                        <span className="roadmap-req">{ph.rankMin.toUpperCase()} · Lv.{ph.levelMin}</span>
+                      </div>
+                      {status === 'current' && saveData && (
+                        <span className="roadmap-progress">[{saveData.kills}/{ph.killsForBoss}]</span>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+
+              <div className="char-detail-divider" />
+
+              <div className="char-detail-skills">
+                {selChar.skills.map(s => (
+                  <span key={s.id} className="char-detail-skill" style={{ color: s.color }}>
+                    {s.icon} {s.name} [{s.key}]
+                  </span>
+                ))}
+                <span className="char-detail-skill" style={{ color: selChar.color }}>
+                  ★ {selChar.superName} [F]
+                </span>
+              </div>
+            </div>
           </div>
 
-          <button className="start-btn" onClick={startGame} style={{ '--accent': CHARACTERS[selectedChar].color } as React.CSSProperties}>
-            ▶ INICIAR MISSÃO
-          </button>
+          {/* Hidden admin button */}
+          <button className="admin-trigger" onClick={() => { setAdminOpen(true); setAdminInput(''); setAdminError(false) }}>⏻</button>
+
+          {/* Admin console */}
+          {adminOpen && (
+            <div className="admin-overlay" onClick={() => setAdminOpen(false)}>
+              <div className="admin-console" onClick={e => e.stopPropagation()}>
+                <div className="admin-header">TERMINAL DE ADMINISTRAÇÃO</div>
+                <div className="admin-body">
+                  <div className="admin-line">&gt; Digite o comando de acesso...</div>
+                  {adminError && <div className="admin-line admin-error">ACESSO NEGADO</div>}
+                  {adminUnlocked && <div className="admin-line admin-ok">✔ PERSONAGEM OVERRIDE DESBLOQUEADO</div>}
+                </div>
+                <div className="admin-input-row">
+                  <span className="admin-prompt">&gt;</span>
+                  <input
+                    className="admin-input"
+                    type="text"
+                    value={adminInput}
+                    onChange={e => setAdminInput(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') submitAdmin() }}
+                    autoFocus
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="menu-controls">
             <span>[ WASD : Mover ]</span>
             <span>[ Click : Atirar ]</span>
-            <span>[ Q / W / E : Skills ]</span>
+            <span>[ Q / SPACE / E / R : Skills ]</span>
             <span>[ F : Super ]</span>
             <span>[ B : Loja ]</span>
             <span>[ R : Reiniciar ]</span>
@@ -391,6 +620,24 @@ export default function Game() {
               </span>
               <span className="rank-mult">x{hud.rankMult.toFixed(1)}</span>
             </div>
+            <div className="rank-progress">
+              {(() => {
+                const curRankIdx = RANKS.findIndex(r => r.label === hud.rankLabel)
+                const nextRank = RANKS[curRankIdx + 1]
+                if (!nextRank) return null
+                const curPoints = RANKS[curRankIdx].points
+                const nextPoints = nextRank.points
+                const progress = Math.min(1, (hud.rankPoints - curPoints) / (nextPoints - curPoints))
+                return (
+                  <div className="rank-bar-wrap">
+                    <div className="rank-bar">
+                      <div className="rank-fill" style={{ width: `${progress * 100}%` }} />
+                    </div>
+                    <span className="rank-next">{nextRank.label}</span>
+                  </div>
+                )
+              })()}
+            </div>
             <div className="hud-phase">
               <span className="phase-name">{hud.phaseName}</span>
               {!hud.bossActive && (
@@ -429,6 +676,7 @@ export default function Game() {
               data-key={skill.key}
               style={{ '--skill-color': skill.color } as React.CSSProperties}
               title={skill.desc}
+              onClick={() => { const g = gameRef.current; if (!g.gameOver && !g.paused) useSkill(g, i) }}
             >
               <div className="skill-icon">{skill.icon}</div>
               <div className="skill-name">{skill.name}</div>
@@ -441,6 +689,7 @@ export default function Game() {
             className={`skill-btn super-btn ${hud.superCharge >= 100 ? 'ready' : ''} ${hud.superActive ? 'active' : ''}`}
             data-key="F"
             title="Super (F)"
+            onClick={() => { const g = gameRef.current; if (!g.gameOver && !g.paused) useSuper(g) }}
           >
             <div className="skill-icon">★</div>
             <div className="skill-name">SUPER</div>
@@ -455,7 +704,33 @@ export default function Game() {
           {hud.credits}
         </div>
 
-        <button className="shop-toggle" onClick={() => setShopOpen(o => !o)}>
+        <button className="pause-btn" onClick={() => { setPauseOpen(true); gameRef.current.paused = true }} aria-label="Menu">
+          ☰
+        </button>
+
+        {pauseOpen && (
+          <div className="pause-menu-overlay" onClick={() => { setPauseOpen(false); gameRef.current.paused = false }}>
+            <div className="pause-menu" onClick={e => e.stopPropagation()}>
+              <h2>▸ PAUSA</h2>
+              <div className="pause-btn-row">
+                <button className="pause-action-btn" onClick={() => { setPauseOpen(false); gameRef.current.paused = false }}>
+                  ▶ RETORNAR [ESC]
+                </button>
+                <button className="pause-action-btn" onClick={() => { setPauseOpen(false); gameRef.current.paused = false; setShopOpen(true) }}>
+                  🛒 LOJA [B]
+                </button>
+                <button className="pause-action-btn" onClick={() => { setPauseOpen(false); gameRef.current.paused = false; setSettingsOpen(true) }}>
+                  🔊 SOM [M]
+                </button>
+                <button className="pause-action-btn danger" onClick={() => { setPauseOpen(false); gameRef.current.paused = false; goToMenu() }}>
+                  ⏹ SAIR
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      <button className="shop-toggle" onClick={() => setShopOpen(o => !o)}>
           [B] LOJA
         </button>
         <button className="shop-toggle settings-btn" onClick={() => setSettingsOpen(o => !o)}>
@@ -540,7 +815,7 @@ export default function Game() {
                             disabled={unlocked || !canBuy}
                             onClick={() => buySkill(i)}
                           >
-                            {unlocked ? '✓' : `●${skill.cost}`}
+                            {unlocked ? '✓' : skill.cost === 0 ? 'FREE' : `●${skill.cost}`}
                           </button>
                         </div>
                       )
@@ -591,6 +866,14 @@ export default function Game() {
                 </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {isTouchDevice && !isLandscape && (
+          <div className="rotate-overlay">
+            <div className="rotate-icon">↻</div>
+            <p>ROTACIONE O DISPOSITIVO</p>
+            <span>Modo paisagem obrigatório</span>
           </div>
         )}
       </div>
